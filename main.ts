@@ -28,7 +28,7 @@ import { BPS, runBars, type Bar, type BarsState, type BuyInput, type SellInput }
 const FAST_BARS = 12;
 const SLOW_BARS = 36;
 const LOOKBACK = 24;
-const MIN_RETURN = 0.0;
+const MIN_RETURN = 0.005;
 const MAX_VOL = 0.06;
 const TRAIL_DROP_NUM = 9n; // sell when value <= peak * 9/10
 const TRAIL_DROP_DEN = 10n;
