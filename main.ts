@@ -5,7 +5,7 @@
 // Per symbol, over its own closes only (warm-up batches included for
 // indicator seeding, no orders while warming up; no clock, no randomness,
 // no environment reads):
-//   Entry: EMA(12) above EMA(36) AND 24-bar return above 0% AND the
+//   Entry: EMA(12) above EMA(36) AND 24-bar return above +0.5% AND the
 //          standard deviation of the last 24 bar returns below 6%.
 //          Candidates are ranked by 24-bar return, strongest first.
 //   Exit (whole position): EMA(12) falls below EMA(36), or the position
