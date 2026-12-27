@@ -26,7 +26,7 @@ import { BPS, runBars, type Bar, type BarsState, type BuyInput, type SellInput }
 
 const RSI_PERIOD = 14;
 const BAND_PERIOD = 20;
-const BAND_SIGMAS = 2;
+const BAND_SIGMAS = 2; // lower band at mean - 2 sigma (2.5 scanned: identical results, RSI gate binds first)
 const RSI_ENTRY_MAX = 25; // at or below: oversold
 const RSI_EXIT_MIN = 70; // at or above: bounced out
 const STOP_LOSS = [4n, 5n] as const; // worth 4/5 of cost
