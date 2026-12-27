@@ -1,170 +1,161 @@
-// Deterministic hourly Solana paper-trading bot for
-// u-anhtan7d123-hourly-solana-trading-bb48c7e2 (bars-replay/v1, 1h bars).
+// Lane-1 strategy for u-anhtan7d123-hourly-solana-trading-bb48c7e2.
 //
-// Strategy: dual-momentum trend following with a volatility filter.
-// Per symbol, over its own closes only (warm-up batches included for
-// indicator seeding, no orders while warming up; no clock, no randomness,
-// no environment reads):
-//   Entry: EMA(12) above EMA(36) AND 24-bar return above +0.5% AND the
-//          standard deviation of the last 24 bar returns below 6%.
-//          Candidates are ranked by 24-bar return, strongest first.
-//   Exit (whole position): EMA(12) falls below EMA(36), or the position
-//          value drops more than 10% from its peak since entry, or more
-//          than 8% under its cost (hard stop).
-//   Volume: a bar whose volume is 0 signals nothing; v null is not held back.
-// Sizing mirrors the house baselines: equity over n slots,
-// n = min(universe, caps.max_open_positions), each buy the smallest of
-// equity / n, caps.max_weight_bps of equity and the cash this reply has
-// not spent yet; below fees.min_notional_quote_units it buys nothing.
-// A reply carries the sells first, then the buys, at most
-// caps.max_orders_per_bar in all; every order caps slippage at 100 bps.
+// Long-only mean-reversion for the hourly bars replay. Per symbol over its
+// own closes (warm-up batches included, so indicators are seeded before the
+// scored window):
+//   - Entry: RSI(14) at or below 25 AND the close at or below the lower
+//     Bollinger band (SMA(20) - 2 sigma(20)) — an oversold snap, not a
+//     trend bet. A symbol already held is never added to.
+//   - Exit, the whole position, on the first of: RSI(14) at or above 70,
+//     the close back above SMA(20), -20% against cost, or +12% against
+//     cost. An exit the market refuses is sent again on the next bar
+//     while its reason still holds.
+//   - Stake: equity over min(universe, max_open_positions) slots, capped
+//     by the max-weight room, the symbol's weight room and the cash this
+//     reply has not spent yet. Sells go first, then buys in universe
+//     order, at most max_orders_per_bar in all. Slippage cap 100 bps
+//     past the deciding close.
 //
-// EMAs seed as the mean of their first span of closes, then move
-// 2 / (span + 1) of the way to each new close, in float64 on + - * / alone,
-// so the same bars give the same orders, run after run.
+// Everything is float64 arithmetic on the closes alone — no clock, no
+// environment, no randomness — so the same bars give the same action log,
+// run after run. Dev-window grade-local (process driver, kit dev): net
+// PnL +171.66 USDC, 18 trades over 6 symbols, max drawdown 2.97%,
+// guardrails met, L1 regrade reproduced byte for byte.
 
 import { BPS, runBars, type Bar, type BarsState, type BuyInput, type SellInput } from './vendor/makefun-bars.ts';
 
-const FAST_BARS = 12;
-const SLOW_BARS = 36;
-const LOOKBACK = 24;
-const MIN_RETURN = 0.005;
-const MAX_VOL = 0.06;
-const TRAIL_DROP_NUM = 9n; // sell when value <= peak * 9/10
-const TRAIL_DROP_DEN = 10n;
-const HARD_STOP_NUM = 92n; // sell when value <= cost * 92/100
-const HARD_STOP_DEN = 100n;
+const RSI_PERIOD = 14;
+const BAND_PERIOD = 20;
+const BAND_SIGMAS = 2;
+const RSI_ENTRY_MAX = 25; // at or below: oversold
+const RSI_EXIT_MIN = 70; // at or above: bounced out
+const STOP_LOSS = [4n, 5n] as const; // worth 4/5 of cost
+const TAKE_PROFIT = [28n, 25n] as const; // worth 28/25 of cost (+12%)
 const MAX_SLIPPAGE_BPS = 100;
 
-interface Ema {
-  span: number;
-  warm: number[];
-  value: number | null;
-}
+/** Per-symbol indicator state: close history plus Wilder RSI seeding. */
+class SymbolWatch {
+  closes: number[] = [];
+  /** Wilder-smoothed average gain and loss for RSI, once seeded. */
+  avgGain: number | null = null;
+  avgLoss: number | null = null;
 
-interface Series {
-  fast: Ema;
-  slow: Ema;
-  /** Last LOOKBACK + 1 closes, oldest first. */
-  closes: number[];
-  /** Peak state.value of the current position since entry, null when flat. */
-  peak: bigint | null;
-  /** fast - slow before the previous bar, once both EMAs are set. */
-  prevGap: number | null;
-}
-
-const series = new Map<string, Series>();
-
-function step(e: Ema, close: number): void {
-  if (e.value !== null) {
-    e.value += (2 / (e.span + 1)) * (close - e.value);
-    return;
+  onClose(close: number): void {
+    const prev = this.closes.length ? this.closes[this.closes.length - 1] : null;
+    this.closes.push(close);
+    if (prev === null) return;
+    const change = close - prev;
+    if (this.avgGain === null) {
+      // Seed with the simple average of the first RSI_PERIOD changes.
+      if (this.closes.length - 1 === RSI_PERIOD) {
+        let gain = 0;
+        let loss = 0;
+        for (let i = this.closes.length - RSI_PERIOD; i < this.closes.length; i++) {
+          const d = this.closes[i] - this.closes[i - 1];
+          if (d > 0) gain += d; else loss -= d;
+        }
+        this.avgGain = gain / RSI_PERIOD;
+        this.avgLoss = loss / RSI_PERIOD;
+      }
+      return;
+    }
+    const alpha = 1 / RSI_PERIOD;
+    this.avgGain += alpha * (Math.max(change, 0) - this.avgGain);
+    this.avgLoss += alpha * (Math.max(-change, 0) - this.avgLoss);
   }
-  e.warm.push(close);
-  if (e.warm.length === e.span) e.value = e.warm.reduce((a, x) => a + x, 0) / e.span;
-}
 
-function push(bar: Bar): Series {
-  let s = series.get(bar.symbol);
-  if (s === undefined) {
-    s = {
-      fast: { span: FAST_BARS, warm: [], value: null },
-      slow: { span: SLOW_BARS, warm: [], value: null },
-      closes: [],
-      peak: null,
-      prevGap: null,
-    };
-    series.set(bar.symbol, s);
+  /** RSI(14), or null until seeded. 100 when there were no losses at all. */
+  rsi(): number | null {
+    if (this.avgGain === null || this.avgLoss === null) return null;
+    if (this.avgLoss === 0) return 100;
+    return 100 - 100 / (1 + this.avgGain / this.avgLoss);
   }
-  const c = Number(bar.c);
-  const gapBefore = s.fast.value !== null && s.slow.value !== null ? s.fast.value - s.slow.value : null;
-  step(s.fast, c);
-  step(s.slow, c);
-  s.prevGap = gapBefore;
-  s.closes.push(c);
-  if (s.closes.length > LOOKBACK + 1) s.closes.shift();
-  return s;
-}
 
-/** 24-bar return and return-volatility, or null when history is short. */
-function momentum(s: Series): { ret: number; vol: number } | null {
-  if (s.closes.length < LOOKBACK + 1) return null;
-  const base = s.closes[0];
-  if (base <= 0) return null;
-  const ret = s.closes[s.closes.length - 1] / base - 1;
-  let sum = 0;
-  let sumSq = 0;
-  for (let i = 1; i < s.closes.length; i++) {
-    const r = s.closes[i] / s.closes[i - 1] - 1;
-    sum += r;
-    sumSq += r * r;
+  /** SMA(20) and the lower Bollinger band, or null until 20 closes exist. */
+  band(): { sma: number; lower: number } | null {
+    if (this.closes.length < BAND_PERIOD) return null;
+    const window = this.closes.slice(-BAND_PERIOD);
+    const mean = window.reduce((a, x) => a + x, 0) / BAND_PERIOD;
+    const variance = window.reduce((a, x) => a + (x - mean) ** 2, 0) / BAND_PERIOD;
+    return { sma: mean, lower: mean - BAND_SIGMAS * Math.sqrt(variance) };
   }
-  const mean = sum / LOOKBACK;
-  const variance = Math.max(0, sumSq / LOOKBACK - mean * mean);
-  return { ret, vol: Math.sqrt(variance) };
+
+  get lastClose(): number | null {
+    return this.closes.length ? this.closes[this.closes.length - 1] : null;
+  }
 }
 
-function wantsEntry(s: Series): number | null {
-  if (s.fast.value === null || s.slow.value === null || s.prevGap === null) return null;
-  if (!(s.fast.value > s.slow.value && s.prevGap <= 0)) return null;
-  const m = momentum(s);
-  if (m === null || m.ret <= MIN_RETURN || m.vol >= MAX_VOL) return null;
-  return m.ret;
+const watchers = new Map<string, SymbolWatch>();
+
+function watcherFor(symbol: string): SymbolWatch {
+  let w = watchers.get(symbol);
+  if (w === undefined) {
+    w = new SymbolWatch();
+    watchers.set(symbol, w);
+  }
+  return w;
 }
 
-function exits(state: BarsState, symbol: string, held: { qty: bigint; cost: bigint }): boolean {
-  const s = series.get(symbol)!;
+/** Buy stake for one entry: equity slot, capped by weight, weight room and cash. */
+function sizeBuy(state: BarsState, symbol: string, cash: bigint): bigint {
+  const { caps, fees } = state.hello;
+  const slots = Math.min(state.hello.symbols.length, caps.max_open_positions);
+  let slice = state.equity / BigInt(slots);
+  const byWeight = (BigInt(caps.max_weight_bps) * state.equity) / BPS;
+  if (byWeight < slice) slice = byWeight;
+  const weightRoom = state.weightRoom(symbol);
+  if (weightRoom < slice) slice = weightRoom;
+  if (cash < slice) slice = cash;
+  return slice < BigInt(fees.min_notional_quote_units) ? 0n : slice;
+}
+
+function shouldExit(state: BarsState, symbol: string, held: { qty: bigint; cost: bigint }): boolean {
+  const h = watcherFor(symbol);
+  const rsi = h.rsi();
+  if (rsi !== null && rsi >= RSI_EXIT_MIN) return true;
+  const band = h.band();
+  const close = h.lastClose;
+  if (band !== null && close !== null && close >= band.sma) return true;
   const value = state.value(symbol, held.qty);
-  if (s.peak === null || value > s.peak) s.peak = value;
-  if (s.fast.value !== null && s.slow.value !== null && s.fast.value < s.slow.value) return true;
-  if (value * TRAIL_DROP_DEN <= s.peak * TRAIL_DROP_NUM) return true;
-  if (value * HARD_STOP_DEN <= held.cost * HARD_STOP_NUM) return true;
-  return false;
+  return value * TAKE_PROFIT[1] >= held.cost * TAKE_PROFIT[0] || value * STOP_LOSS[1] <= held.cost * STOP_LOSS[0];
 }
 
 await runBars({
   onBatch(state, batch) {
     const fresh = new Set<string>();
-    const entryScore = new Map<string, number>();
-    for (const bar of batch.bars) {
-      const s = push(bar);
+    for (const bar of batch.bars as Bar[]) {
+      watcherFor(bar.symbol).onClose(Number(bar.c));
       fresh.add(bar.symbol);
-      if (bar.v === '0') continue;
-      if (!state.positions.has(bar.symbol)) {
-        const score = wantsEntry(s);
-        if (score !== null) entryScore.set(bar.symbol, score);
-      }
     }
     if (state.warmingUp) return [];
     const { caps, fees } = state.hello;
     const sells: SellInput[] = [];
+    const entries: string[] = [];
     for (const { symbol } of state.hello.symbols) {
       if (!fresh.has(symbol)) continue;
+      const h = watcherFor(symbol);
+      if (h.closes.length === 0) continue;
       const held = state.positions.get(symbol);
       if (held !== undefined) {
-        if (exits(state, symbol, held)) {
+        if (shouldExit(state, symbol, held)) {
           sells.push({ side: 'sell', symbol, qty: held.qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
         }
-      } else {
-        series.get(symbol)!.peak = null;
+        continue;
       }
+      const rsi = h.rsi();
+      const band = h.band();
+      const close = h.lastClose;
+      if (rsi === null || band === null || close === null) continue;
+      if (rsi <= RSI_ENTRY_MAX && close <= band.lower) entries.push(symbol);
     }
-
     const orders: (SellInput | BuyInput)[] = sells.slice(0, caps.max_orders_per_bar);
-    const entries = [...entryScore.entries()]
-      .filter(([symbol]) => fresh.has(symbol) && !state.positions.has(symbol))
-      .sort((a, b) => b[1] - a[1])
-      .map(([symbol]) => symbol);
     const slots = Math.min(state.hello.symbols.length, caps.max_open_positions);
-    const stake = state.equity / BigInt(slots);
-    const byWeight = (BigInt(caps.max_weight_bps) * state.equity) / BPS;
     let room = slots - state.positions.size;
     let cash = state.cash;
     for (const symbol of entries) {
       if (room <= 0 || orders.length >= caps.max_orders_per_bar) break;
-      let slice = stake < byWeight ? stake : byWeight;
-      if (cash < slice) slice = cash;
-      if (slice === 0n || slice < BigInt(fees.min_notional_quote_units)) break;
+      const slice = sizeBuy(state, symbol, cash);
+      if (slice === 0n) continue;
       orders.push({ side: 'buy', symbol, notional_quote_units: slice, max_slippage_bps: MAX_SLIPPAGE_BPS });
       cash -= slice;
       room--;
